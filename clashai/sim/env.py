@@ -16,7 +16,7 @@ DECISION_TICKS = 5
 
 def make_vector(count: int, threads: int | None = None, *, decision_ticks: int = DECISION_TICKS,
                 level: int = DEFAULT_LEVEL, tower_level: int | None = None, fields: bool = False,
-                max_ticks: int | None = None, jvm_args: Sequence[str] = ()):
+                max_ticks: int | None = None, jvm_args: Sequence[str] = (), arena: str | None = None):
     """A crforge ``VectorBattle`` of ``count`` Ladder battles on this project's tables.
 
     Sets ``JAVA_HOME`` to JDK 21 first (:func:`paths.ensure_java`); ``threads`` defaults to one
@@ -27,7 +27,7 @@ def make_vector(count: int, threads: int | None = None, *, decision_ticks: int =
 
     config = LadderConfig(decision_ticks=decision_ticks, level=level,
                           tower_level=level if tower_level is None else tower_level,
-                          max_ticks=max_ticks)
+                          max_ticks=max_ticks, **({"arena": arena} if arena else {}))
     return VectorBattle(count, threads or paths.default_threads(), install=paths.install_dir(),
                         tables=paths.tables_dir(), config=config, fields=fields,
                         jvm_args=[*paths.jvm_args(), *jvm_args])

@@ -51,7 +51,7 @@ from ..decks import PIGGIES_EQ
 from ..model.policy import load_net
 from ..model.spec import unpack_masks
 from ..sim.env import make_vector
-from .league import League, opponent_decks
+from .league import League, general_decks, opponent_decks
 
 NEG = -1e9
 DEFAULT_INIT = "bc/generalist/best.pt"
@@ -235,6 +235,46 @@ class Evaluator:
                 "games": len(by_deck) * 2 * len(self.seeds)}
 
 
+class GeneralEvaluator:
+    """A held-out scorecard for a generalist: fixed pairs of held-out decks (never trained on),
+    the learner piloting one, the reference the other, both seats and both ways round, on fixed
+    seeds. 0.5 is the reference's level."""
+
+    def __init__(self, reference_path: str, held: list, seeds: int, pairs: int, threads):
+        from ..decks import Deck
+        from ..model.policy import NetPolicy
+
+        self.opponent = NetPolicy(reference_path, name="reference")
+        self.seeds = list(range(EVAL_SEEDS[0], EVAL_SEEDS[0] + seeds))
+        self.threads = threads
+        r = np.random.default_rng(12345)
+        top = sorted(held, key=lambda d: -d.met)[:200]
+        freq = np.array([d.met for d in top], np.float64)
+        self.pairs = []
+        for j in range(pairs):
+            a, b = r.choice(len(top), 2, replace=False, p=freq / freq.sum())
+            self.pairs.append(tuple(Deck(f"h{j}{x}", tuple(top[i].cards), flags=tuple(top[i].slots))
+                                    for x, i in (("a", a), ("b", b))))
+
+    def __call__(self, checkpoint: str) -> dict:
+        from ..eval.arena import Side, play_matches
+        from ..model.policy import NetPolicy
+
+        policy = NetPolicy(checkpoint, name="learner")
+        matches = [(Side(policy, a), Side(self.opponent, b)) for a, b in self.pairs] + \
+                  [(Side(policy, b), Side(self.opponent, a)) for a, b in self.pairs]
+        played = play_matches(matches, self.seeds, threads=self.threads)
+        scores = [g.score for games in played for g in games if g.score is not None]
+        np_ = len(self.pairs)
+        by_deck = {f"pair{j}": float(np.mean([g.score for g in played[j] + played[j + np_]
+                                              if g.score is not None] or [0.5]))
+                   for j in range(np_)}
+        del policy
+        torch.cuda.empty_cache()
+        return {"score": float(np.mean(scores)) if scores else 0.5, "by_deck": by_deck,
+                "games": len(scores)}
+
+
 def main(argv: list[str] | None = None) -> None:
     p = argparse.ArgumentParser(description="PPO for Piggies EQ against a league")
     p.add_argument("--name", required=True)
@@ -277,6 +317,11 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--pool", type=int, default=5, help="recent snapshots the mirror games draw on")
     p.add_argument("--threads", type=int, default=None)
     p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--generalist", action="store_true",
+                   help="the learner plays every training deck of --index, not Piggies EQ")
+    p.add_argument("--index", default="dataset/sub-standard/index.jsonl",
+                   help="labelled dataset index the generalist's decks come from (under <data>)")
+    p.add_argument("--eval-pairs", type=int, default=24, help="generalist: held-out deck pairs")
     args = p.parse_args(argv)
     if args.eval_seeds and args.eval_every % args.snapshot_every:
         raise SystemExit("--eval-every must be a multiple of --snapshot-every: it scores snapshots")
@@ -314,7 +359,11 @@ def main(argv: list[str] | None = None) -> None:
                             weight_decay=0.0)
     critic_opt = torch.optim.AdamW(critic_net.parameters(), lr=args.critic_lr,
                                    betas=(0.9, 0.999), eps=1e-5, weight_decay=0.0)
-    decks, held = opponent_decks()
+    if args.generalist:
+        decks, held_decks = general_decks(paths.data_root() / args.index)
+        held = sum(d.met for d in held_decks)
+    else:
+        decks, held = opponent_decks()
     league = League(decks, uniform=1 - args.hard_share)
     start_iter = 0
     kl_coef = args.kl_coef
@@ -336,9 +385,29 @@ def main(argv: list[str] | None = None) -> None:
     v = make_vector(n, args.threads)
     s = v.schema
     v.set_autoreset_seeds(EVAL_SEEDS[1] + 1, 2**31 - 1)
+    scratch = make_vector(1, 1, arena="Arena_L")
+
+    def restart_with(new):
+        """Restarts battles on new decks: ``new`` is [(battle, (deck0, slots0), (deck1, slots1))]."""
+        if not new:
+            return
+        docs = []
+        for _, (d0, s0), (d1, s1) in new:
+            scratch.reset([int(rng.integers(EVAL_SEEDS[1] + 1, 2**31 - 1))], [d0], [d1], [s0], [s1])
+            scratch.step()
+            docs.append(scratch.replay_json(0))
+        v.start_from_replays([i for i, _, _ in new], docs, [0] * len(new))
     slot_evo = s.slot_evolution
     piggies_slots = PIGGIES_EQ.slots(slot_evo)
-    evaluator = Evaluator(reference_path, args.eval_seeds, args.threads) if args.eval_seeds else None
+    if not args.eval_seeds:
+        evaluator = None
+    elif args.generalist:
+        evaluator = GeneralEvaluator(reference_path, held_decks, args.eval_seeds, args.eval_pairs,
+                                     args.threads)
+    else:
+        evaluator = Evaluator(reference_path, args.eval_seeds, args.threads)
+    deck_freq = np.array([d.met for d in decks], np.float64)
+    deck_freq /= deck_freq.sum()
 
     # Each battle's current game: the learner's seat, its opponent and how it was drawn.
     seat = rng.integers(0, 2, n)
@@ -347,19 +416,26 @@ def main(argv: list[str] | None = None) -> None:
     weight = np.ones(n)            # replay frequency / draw probability, for the weighted score
 
     def draw(i):
-        """The next game of battle ``i``: its seat, opponent deck and pilot."""
+        """The next game of battle ``i``: its seat, league deck (-1: a game against a snapshot),
+        pilot, weight, the learner's deck and the opponent's deck (-1: Piggies EQ)."""
+        own_d = int(rng.choice(len(decks), p=deck_freq)) if args.generalist else -1
         if rng.random() < args.mirror_share:
             snapshots = pool[-args.pool:] or [str(init)]
-            return (int(rng.integers(0, 2)), -1, snapshots[rng.integers(len(snapshots))], 0.0)
+            opp_d = int(rng.choice(len(decks), p=deck_freq)) if args.generalist else -1
+            return (int(rng.integers(0, 2)), -1, snapshots[rng.integers(len(snapshots))], 0.0,
+                    own_d, opp_d)
         probs = league_probs[0]
         d = int(rng.choice(len(decks), p=probs))
         freq = decks[d].met / league.met.sum()
-        return int(rng.integers(0, 2)), d, reference_path, freq / probs[d]
+        return int(rng.integers(0, 2)), d, reference_path, freq / probs[d], own_d, d
 
-    def decks_for(i, seat_i, d):
-        opp = (list(PIGGIES_EQ.cards), piggies_slots) if d < 0 else \
-            (list(decks[d].cards), list(decks[d].slots))
-        own = (list(PIGGIES_EQ.cards), piggies_slots)
+    def deck_of(d):
+        if d < 0:
+            return list(PIGGIES_EQ.cards), piggies_slots
+        return list(decks[d].cards), list(decks[d].slots)
+
+    def decks_for(i, seat_i, own_d, opp_d):
+        own, opp = deck_of(own_d), deck_of(opp_d)
         return (own, opp) if seat_i == 0 else (opp, own)
 
     league_probs = [league.probabilities()]  # refreshed each iteration
@@ -368,7 +444,7 @@ def main(argv: list[str] | None = None) -> None:
     deck = np.array([g[1] for g in games])
     pilot = [g[2] for g in games]
     weight = np.array([g[3] for g in games])
-    sides = [decks_for(i, seat[i], deck[i]) for i in range(n)]
+    sides = [decks_for(i, g[0], g[4], g[5]) for i, g in enumerate(games)]
     v.reset(rng.integers(EVAL_SEEDS[1] + 1, 2**31 - 1, n).tolist(),
             [sd[0][0] for sd in sides], [sd[1][0] for sd in sides],
             [sd[0][1] for sd in sides], [sd[1][1] for sd in sides])
@@ -493,8 +569,9 @@ def main(argv: list[str] | None = None) -> None:
                 buf["dones"][t] = dones
                 # Battles restarted by this step start the game drawn for them.
                 for i in np.flatnonzero(restarting):
-                    seat[i], deck[i], pilot[i], weight[i] = pending.pop(i)
+                    seat[i], deck[i], pilot[i], weight[i] = pending.pop(i)[:4]
                 restarting[:] = False
+                new_decks = []
                 for i in np.flatnonzero(dones):
                     winner = int(v.infos[i, s.info["winner"]])
                     if not faulted[i]:
@@ -508,10 +585,11 @@ def main(argv: list[str] | None = None) -> None:
                             else:
                                 mirror_scores.append(score)
                     nxt = draw(i)
-                    (d0, s0), (d1, s1) = decks_for(i, nxt[0], nxt[1])
-                    v.set_decks(i, d0, d1, s0, s1)
+                    (d0, s0), (d1, s1) = decks_for(i, nxt[0], nxt[4], nxt[5])
+                    new_decks.append((int(i), (d0, s0), (d1, s1)))
                     pending[i] = nxt
                     restarting[i] = True
+                restart_with(new_decks)
             rollout_s = time.time() - t0
 
             # The critic values every row in one pass, and the battles as the rollout leaves them.
@@ -652,6 +730,7 @@ def main(argv: list[str] | None = None) -> None:
         log.close()
         evals.close()
         v.close()
+        scratch.close()
     print(f"done; checkpoints in {out_dir}")
 
 

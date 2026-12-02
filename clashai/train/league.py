@@ -68,13 +68,25 @@ class League:
         m = np.zeros((len(decks), len(cards)), np.int32)
         for i, d in enumerate(decks):
             m[i, [col[c] for c in d.cards]] = 1
-        self.near = (m @ m.T) >= share  # (D, D): each deck with itself and its neighbours
+        # Each deck with itself and its neighbours, as CSR rows (indptr, indices): the pool can
+        # hold thousands of decks, too many for a dense (D, D) matrix.
+        mf = m.astype(np.float32)
+        ptr, idx = [0], []
+        for a in range(0, len(decks), 512):
+            rows = (mf[a:a + 512] @ mf.T) >= share
+            for r in rows:
+                nz = np.flatnonzero(r)
+                idx.append(nz)
+                ptr.append(ptr[-1] + len(nz))
+        self.near_ptr = np.array(ptr, np.int64)
+        self.near_idx = np.concatenate(idx) if idx else np.zeros(0, np.int64)
         self.met = np.array([d.met for d in decks], np.float64)
         self.games = np.zeros(len(decks))
         self.lost = np.zeros(len(decks))  # losses, a draw counting half
 
     def loss_rates(self) -> np.ndarray:
-        games, lost = self.near @ self.games, self.near @ self.lost
+        games = np.add.reduceat(self.games[self.near_idx], self.near_ptr[:-1])
+        lost = np.add.reduceat(self.lost[self.near_idx], self.near_ptr[:-1])
         overall = (self.lost.sum() + 0.5 * self.prior) / (self.games.sum() + self.prior)
         return (lost + self.prior * overall) / (games + self.prior)
 
@@ -102,3 +114,21 @@ class League:
         p, freq, rates = self.probabilities(), self.met / self.met.sum(), self.loss_rates()
         order = np.argsort(-(p / freq))[:k]
         return [(self.decks[i], float(rates[i]), float(p[i])) for i in order]
+
+
+def general_decks(index: Path) -> tuple[list[PoolDeck], list[PoolDeck]]:
+    """Every deck played in a labelled dataset's index, either seat, with how often it is played:
+    (the training decks, the held-out decks). For a generalist learner, which plays them all."""
+    met: Counter = Counter()
+    held: Counter = Counter()
+    with open(index, encoding="utf-8") as f:
+        for line in f:
+            r = json.loads(line)
+            for cards, slots in zip(r["decks"], r["slots"], strict=True):
+                if len(set(cards)) != 8:
+                    continue
+                key = (tuple(cards), tuple(slots))
+                (held if is_held_out(cards) else met)[key] += 1
+    train = [PoolDeck(c, s, n) for (c, s), n in sorted(met.items())]
+    out = [PoolDeck(c, s, n) for (c, s), n in sorted(held.items())]
+    return train, out
