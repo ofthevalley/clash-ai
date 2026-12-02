@@ -368,6 +368,7 @@ def main(argv: list[str] | None = None) -> None:
     start_iter = 0
     kl_coef = args.kl_coef
     best_eval = -1.0
+    rewarm_until = 0
     if resume:
         opt.load_state_dict(resume["optimizer"])
         critic_opt.load_state_dict(resume["critic_optimizer"])
@@ -379,6 +380,13 @@ def main(argv: list[str] | None = None) -> None:
         start_iter = resume["iteration"] + 1
         kl_coef = resume["kl_coef"]
         best_eval = resume.get("best_eval", -1.0)
+        # The critic learned the shaped return (result less the potential now, scaled by 1 +
+        # shaping): a resume with another --shaping retrains it alone first, like a fresh run.
+        old_shaping = float(resume.get("args", {}).get("shaping", args.shaping))
+        if old_shaping != args.shaping:
+            rewarm_until = start_iter + args.critic_warmup
+            print(f"--shaping {old_shaping} -> {args.shaping}: critic warm-up until iter "
+                  f"{rewarm_until}", flush=True)
     pool = sorted(str(f) for f in (out_dir / "pool").glob("iter_*.pt"))
     (out_dir / "args.json").write_text(json.dumps(vars(args), indent=1))
     print(f"{len(decks)} opponent decks ({sum(d.met for d in decks):,} games in the replays; "
@@ -507,7 +515,7 @@ def main(argv: list[str] | None = None) -> None:
             run_eval("start", str(init), -1)
         for it in range(start_iter, args.iters):
             t0 = time.time()
-            warm = it < args.critic_warmup
+            warm = it < args.critic_warmup or it < rewarm_until
             league_probs[0] = league.probabilities()
             net.eval()
             finished = []  # (score, deck, weight, ticks) of the league games, mirror games apart
