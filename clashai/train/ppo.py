@@ -371,6 +371,10 @@ def main(argv: list[str] | None = None) -> None:
     if resume:
         opt.load_state_dict(resume["optimizer"])
         critic_opt.load_state_dict(resume["critic_optimizer"])
+        for g in opt.param_groups:  # a resumed run takes this command's learning rates
+            g["lr"] = args.lr
+        for g in critic_opt.param_groups:
+            g["lr"] = args.critic_lr
         league.load_state_dict(resume["league"])
         start_iter = resume["iteration"] + 1
         kl_coef = resume["kl_coef"]

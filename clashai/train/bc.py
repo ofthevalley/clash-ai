@@ -80,7 +80,7 @@ class Batches:
             for k in rng.permutation(16):
                 idx = np.sort(pool[k * self.batch:(k + 1) * self.batch])
                 b = self.rows.gather(idx, self.max_entities)
-                self.queue.put({key: torch.from_numpy(np.ascontiguousarray(v)).pin_memory()
+                self.queue.put({key: torch.from_numpy(np.ascontiguousarray(v)).pin_memory() if torch.cuda.is_available() else torch.from_numpy(np.ascontiguousarray(v))
                                 for key, v in b.items()})
                 if self.stop:
                     return
@@ -336,10 +336,11 @@ def main(argv: list[str] | None = None) -> None:
         raise SystemExit("--value-only needs --init: the network whose value head to fit")
 
     torch.manual_seed(args.seed)
-    device = torch.device("cuda")
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     # Past this share PyTorch frees its cache instead of growing: on Windows the driver would
     # otherwise spill GPU memory into system RAM and slow training about tenfold.
-    torch.cuda.set_per_process_memory_fraction(0.8)
+    if device.type == "cuda":
+        torch.cuda.set_per_process_memory_fraction(0.8)
     torch.backends.cuda.matmul.allow_tf32 = True
     torch.backends.cudnn.allow_tf32 = True
     t0 = time.time()
